@@ -129,6 +129,13 @@ type ContainerInfoFromMountNSID interface {
 	GetMountNSID() uint64
 }
 
+// BootTimestamper is implemented by events that can tell when they happened.
+// GetBootTimestamp returns the time in nanoseconds since boot
+// (CLOCK_BOOTTIME, like gadget_timestamp), or false if the event has none.
+type BootTimestamper interface {
+	GetBootTimestamp() (uint64, bool)
+}
+
 type ContainerInfoFromNetNSID interface {
 	ContainerInfoSetters
 	GetNetNSID() uint64

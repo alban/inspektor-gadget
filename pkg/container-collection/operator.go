@@ -24,7 +24,12 @@ func (cc *ContainerCollection) EnrichEventByMntNs(event operators.ContainerInfoF
 	mountNsId := event.GetMountNSID()
 	container := cc.LookupContainerByMntns(mountNsId)
 	if container == nil && cc.cachedContainers != nil {
-		container = lookupContainerByMntns(cc.cachedContainers, mountNsId)
+		var ts uint64
+		hasTs := false
+		if e, ok := event.(operators.BootTimestamper); ok {
+			ts, hasTs = e.GetBootTimestamp()
+		}
+		container = lookupCachedContainerByMntns(cc.cachedContainers, mountNsId, ts, hasTs)
 	}
 	if container != nil {
 		event.SetContainerMetadata(container)

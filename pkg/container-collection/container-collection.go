@@ -306,12 +306,16 @@ func (cc *ContainerCollection) LookupMntnsByContainer(namespace, pod, container 
 	return
 }
 
-func lookupContainerByMntns(m *sync.Map, mntnsid uint64) *Container {
+// lookupCachedContainerByMntns looks up a removed container by its mount
+// namespace inode id, for an event that happened at the given time
+// (CLOCK_BOOTTIME, in nanoseconds; hasTs false if unknown). See
+// Container.mntNsOwnerAt().
+func lookupCachedContainerByMntns(m *sync.Map, mntnsid uint64, ts uint64, hasTs bool) *Container {
 	var container *Container
 
 	m.Range(func(key, value interface{}) bool {
 		c := value.(*Container)
-		if c.Mntns == mntnsid {
+		if c.Mntns == mntnsid && c.mntNsOwnerAt(ts, hasTs) {
 			container = c
 			// container found, stop iterating
 			return false
@@ -479,7 +483,7 @@ func (cc *ContainerCollection) EnrichByMntNs(event *eventtypes.CommonData, mount
 
 	container := cc.LookupContainerByMntns(mountnsid)
 	if container == nil && cc.cachedContainers != nil {
-		container = lookupContainerByMntns(cc.cachedContainers, mountnsid)
+		container = lookupCachedContainerByMntns(cc.cachedContainers, mountnsid, 0, false)
 	}
 
 	if container != nil {

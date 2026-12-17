@@ -31,14 +31,16 @@ func init() {
 }
 
 const (
-	MntNsIdType = "type:" + ebpftypes.MntNsTypeName
-	NetNsIdType = "type:" + ebpftypes.NetNsTypeName
+	MntNsIdType     = "type:" + ebpftypes.MntNsTypeName
+	NetNsIdType     = "type:" + ebpftypes.NetNsTypeName
+	TimestampIdType = "type:" + ebpftypes.TimestampTypeName
 )
 
 type EventWrapperBase struct {
 	ds                           datasource.DataSource
 	MntnsidAccessor              datasource.FieldAccessor
 	NetnsidAccessor              datasource.FieldAccessor
+	timestampAccessor            datasource.FieldAccessor
 	nodeAccessor                 datasource.FieldAccessor
 	namespaceAccessor            datasource.FieldAccessor
 	podnameAccessor              datasource.FieldAccessor
@@ -104,9 +106,25 @@ func GetEventWrappers(gadgetCtx operators.GadgetContext) (map[datasource.DataSou
 		if err != nil {
 			return nil, fmt.Errorf("registering accessors: %w", err)
 		}
+		accessors.timestampAccessor = timestampField(ds)
 		res[ds] = accessors
 	}
 	return res, nil
+}
+
+// timestampField returns the field with the time of the event, if any: the
+// gadget_timestamp field named timestamp_raw, else the first one.
+func timestampField(ds datasource.DataSource) datasource.FieldAccessor {
+	fields := ds.GetFieldsWithTag(TimestampIdType)
+	for _, f := range fields {
+		if f.Name() == "timestamp_raw" {
+			return f
+		}
+	}
+	if len(fields) > 0 {
+		return fields[0]
+	}
+	return nil
 }
 
 func Subscribe(
@@ -361,6 +379,18 @@ func (ev *EventWrapper) GetMountNSID() uint64 {
 
 func (ev *EventWrapper) GetNetNSID() uint64 {
 	return getUint64(ev.NetnsidAccessor, ev.Data)
+}
+
+// GetBootTimestamp implements operators.BootTimestamper.
+func (ev *EventWrapper) GetBootTimestamp() (uint64, bool) {
+	if ev.timestampAccessor == nil {
+		return 0, false
+	}
+	v, err := ev.timestampAccessor.Uint64(ev.Data)
+	if err != nil || v == 0 {
+		return 0, false
+	}
+	return v, true
 }
 
 func (ev *EventWrapper) SetPodMetadata(container types.Container) {

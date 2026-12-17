@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"golang.org/x/sys/unix"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/inspektor-gadget/inspektor-gadget/pkg/operators"
 	"github.com/inspektor-gadget/inspektor-gadget/pkg/testing/utils"
 	types "github.com/inspektor-gadget/inspektor-gadget/pkg/types"
 )
@@ -398,4 +400,88 @@ func TestWithTracerCollection(t *testing.T) {
 	// This is in a separated line to understand who is causing the issue.
 	cc.EnrichByNetNs(&ev, containers[0].Netns)
 	require.Equal(t, expected, ev, "events should be equal")
+}
+
+type fakeMntNsEvent struct {
+	mntns     uint64
+	ts        uint64
+	container types.Container
+}
+
+func (e *fakeMntNsEvent) SetNode(string)                         {}
+func (e *fakeMntNsEvent) SetPodMetadata(types.Container)         {}
+func (e *fakeMntNsEvent) SetContainerMetadata(c types.Container) { e.container = c }
+func (e *fakeMntNsEvent) GetMountNSID() uint64                   { return e.mntns }
+
+type fakeTimestampedMntNsEvent struct{ fakeMntNsEvent }
+
+func (e *fakeTimestampedMntNsEvent) GetBootTimestamp() (uint64, bool) { return e.ts, true }
+
+// TestEnrichByMntNsAfterRelease checks that once a removed container released
+// its mount namespace, the cache only attributes to it the events that
+// happened before: after the release, the kernel can give the same inode id
+// to a new namespace (it allocates the lowest free one).
+func TestEnrichByMntNsAfterRelease(t *testing.T) {
+	const mntns = 4026532608
+	p := make([]int, 2)
+	require.NoError(t, unix.Pipe(p))
+	t.Cleanup(func() { unix.Close(p[1]) })
+
+	cc := ContainerCollection{cachedContainers: &sync.Map{}}
+	container := &Container{
+		Runtime: RuntimeMetadata{
+			BasicRuntimeMetadata: types.BasicRuntimeMetadata{ContainerID: "container"},
+		},
+		Mntns:   mntns,
+		mntNsFd: p[0],
+	}
+	cc.AddContainer(container)
+
+	enrich := func(e operators.ContainerInfoFromMountNSID) types.Container {
+		cc.EnrichEventByMntNs(e)
+		switch e := e.(type) {
+		case *fakeMntNsEvent:
+			return e.container
+		case *fakeTimestampedMntNsEvent:
+			return e.container
+		}
+		return nil
+	}
+
+	before := bootTimeNs()
+	require.Equal(t, container, enrich(&fakeMntNsEvent{mntns: mntns}), "live container")
+
+	cc.RemoveContainer("container")
+	after := bootTimeNs()
+
+	require.Equal(t, container, enrich(&fakeTimestampedMntNsEvent{fakeMntNsEvent{mntns: mntns, ts: before}}),
+		"an event from before the release belongs to the removed container")
+	require.Nil(t, enrich(&fakeTimestampedMntNsEvent{fakeMntNsEvent{mntns: mntns, ts: after}}),
+		"an event from after the release can belong to a new namespace with the same inode id")
+	require.Nil(t, enrich(&fakeMntNsEvent{mntns: mntns}),
+		"without a timestamp, the event cannot be attributed once the namespace was released")
+
+	// Leaving the cache releases the mount namespace again: the release time
+	// must not move.
+	releasedAt := atomic.LoadUint64(&container.mntNsReleasedAt)
+	container.close()
+	require.Equal(t, releasedAt, atomic.LoadUint64(&container.mntNsReleasedAt))
+}
+
+// TestEnrichByMntNsCachedBeforeRelease checks that a cached container that
+// still holds its mount namespace is found for events without a timestamp.
+func TestEnrichByMntNsCachedBeforeRelease(t *testing.T) {
+	const mntns = 4026532608
+	cc := ContainerCollection{cachedContainers: &sync.Map{}}
+	container := &Container{
+		Runtime: RuntimeMetadata{
+			BasicRuntimeMetadata: types.BasicRuntimeMetadata{ContainerID: "container"},
+		},
+		Mntns: mntns,
+	}
+	cc.cachedContainers.Store("container", container)
+
+	e := &fakeMntNsEvent{mntns: mntns}
+	require.True(t, cc.EnrichEventByMntNs(e))
+	require.Equal(t, container, e.container)
 }

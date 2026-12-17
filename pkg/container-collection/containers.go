@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/moby/moby/client/pkg/stringid"
@@ -77,6 +78,13 @@ type Container struct {
 	mntNsFd int
 	netNsFd int
 
+	// mntNsReleasedAt is the time (CLOCK_BOOTTIME, in nanoseconds) at which
+	// releaseMntNs() released the mount namespace, or 0 while it is held.
+	// From then on, the kernel can give the mount namespace inode id to a new
+	// namespace, so the cache only attributes to this container the events that
+	// happened before. Accessed atomically.
+	mntNsReleasedAt uint64
+
 	// when the container was removed. Useful for running cached containers.
 	deletionTimestamp time.Time
 }
@@ -91,6 +99,10 @@ type Container struct {
 // data not yet written back is lost. The price is that the mount namespace
 // inode id can be reused while the container is cached.
 func (c *Container) releaseMntNs() {
+	// Record the time before releasing, so that an event of a new namespace
+	// with the same inode id is always later. Only the first release counts:
+	// close() calls this again when the container leaves the cache.
+	atomic.CompareAndSwapUint64(&c.mntNsReleasedAt, 0, bootTimeNs())
 	fd := c.mntNsFd
 	c.mntNsFd = 0
 	if fd != 0 {
@@ -98,6 +110,32 @@ func (c *Container) releaseMntNs() {
 		// can block, e.g. on an NFS mount: don't block the caller.
 		go unix.Close(fd)
 	}
+}
+
+// bootTimeNs returns the current CLOCK_BOOTTIME in nanoseconds, the clock of
+// gadget_timestamp fields (bpf_ktime_get_boot_ns()).
+func bootTimeNs() uint64 {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err != nil {
+		// Should not happen. Returning 1 keeps the namespace marked as
+		// released, so the cache does not attribute later events to it.
+		return 1
+	}
+	return uint64(ts.Nano())
+}
+
+// mntNsOwnerAt reports whether an event in the container's mount namespace
+// that happened at the given time (CLOCK_BOOTTIME, in nanoseconds) belongs to
+// the container. That is always the case while the mount namespace is held.
+// Once it was released, its inode id can belong to a new namespace: only
+// events with a timestamp from before the release are attributed, and events
+// without a timestamp (hasTs false) are not.
+func (c *Container) mntNsOwnerAt(ts uint64, hasTs bool) bool {
+	releasedAt := atomic.LoadUint64(&c.mntNsReleasedAt)
+	if releasedAt == 0 {
+		return true
+	}
+	return hasTs && ts < releasedAt
 }
 
 // close releases any resources (like  file descriptors) the container is using.
